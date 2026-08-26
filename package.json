@@ -116,13 +116,14 @@
         },
         "markdownPdf.highDpi": {
           "type": "number",
-          "default": 2,
+          "default": 3,
           "enum": [
             1,
             2,
-            3
+            3,
+            4
           ],
-          "description": "Rasterization scale factor for Mermaid diagrams (2 = 2x Retina quality)."
+          "description": "Rasterization scale factor for the whole page AND Mermaid diagrams (diagrams render at 2x this). 3 = crisp; 4 = maximum quality, larger PDFs."
         }
       }
     }
