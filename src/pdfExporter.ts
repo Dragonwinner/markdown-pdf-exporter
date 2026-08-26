@@ -264,11 +264,14 @@ function markdownPdfHtml(
     }
     code {
       font-family: Consolas, "Courier New", monospace;
-      background: #f1f5f9;
-      padding: 2px 5px;
-      border-radius: 4px;
+      /* No background/padding on inline code: html2canvas renders a wrapped
+         inline background as ONE box spanning both lines (it ignores
+         box-decoration-break), which overlaps neighboring lines. Color +
+         monospace keeps inline code distinct without a box that can mis-render. */
       font-size: 0.9em;
       color: #be185d;
+      overflow-wrap: anywhere;
+      word-break: break-word;
     }
     pre code {
       background: transparent;
@@ -515,7 +518,10 @@ function markdownPdfHtml(
 
             const svgEl = block.querySelector('svg');
             if (svgEl) {
-              const dpiScale = payload.options.highDpi || 2;
+              // Render the diagram bitmap at a HIGHER factor than the page
+              // capture (html2canvas scale below) so the mermaid <img> still has
+              // spare resolution after the whole page is re-rasterized.
+              const dpiScale = (payload.options.highDpi || 2) * 2;
               const png = await withTimeout(svgToPng(svgEl, dpiScale), 10000);
               if (png) {
                 const img = document.createElement('img');
@@ -633,7 +639,7 @@ function markdownPdfHtml(
         try {
           const captureRect = captureArticle.getBoundingClientRect();
           pageCanvas = await html2canvas(captureArticle, {
-            scale: 1.5,
+            scale: Math.max(2, payload.options.highDpi || 2),
             width: Math.ceil(captureRect.width),
             height: Math.ceil(captureRect.height),
             windowWidth: Math.max(
@@ -664,8 +670,8 @@ function markdownPdfHtml(
         const xOffset = (pw - fw) / 2;
 
         pdf.addImage(
-          pageCanvas.toDataURL('image/jpeg', 0.94),
-          'JPEG',
+          pageCanvas.toDataURL('image/png'),
+          'PNG',
           xOffset,
           margin,
           fw,
