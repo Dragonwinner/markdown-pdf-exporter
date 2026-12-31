@@ -10,3 +10,4 @@ yarn.lock
 *.vsix
 .DS_Store
 *.map
+*.pdf

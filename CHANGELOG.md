@@ -2,6 +2,16 @@
 
 All notable changes to the **Markdown to PDF (with Mermaid & Math)** extension will be documented in this file.
 
+## [Unreleased]
+
+### Fixed
+- `$` signs inside fenced code blocks are no longer treated as math.
+- KaTeX equations and Mermaid labels lost their inline styles in the export panel.
+
+### Changed
+- Updated Mermaid to 12.4.1 and DOMPurify to 3.5.3.
+- `<style>` blocks inside Markdown files are ignored.
+
 ## [1.0.1] - 2026-08-19
 
 ### Improved

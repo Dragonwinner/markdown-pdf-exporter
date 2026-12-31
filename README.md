@@ -5,7 +5,7 @@
 ### *The Ultimate Local-First Markdown to PDF Exporter with Flawless Mermaid Diagrams, KaTeX LaTeX Equations, and Smart Pagination for VS Code.*
 
 [![VS Code Extension](https://img.shields.io/badge/VS_Code-v1.85.0+-007ACC?logo=visualstudiocode&logoColor=white)](https://marketplace.visualstudio.com)
-[![Mermaid Version](https://img.shields.io/badge/Mermaid-v11.16.1-ff3670?logo=mermaid&logoColor=white)](https://mermaid.js.org)
+[![Mermaid Version](https://img.shields.io/badge/Mermaid-v12.4.1-ff3670?logo=mermaid&logoColor=white)](https://mermaid.js.org)
 [![KaTeX Math](https://img.shields.io/badge/KaTeX_LaTeX-Enabled-3775a9?logo=latex&logoColor=white)](https://katex.org)
 [![License](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 [![Offline First](https://img.shields.io/badge/Privacy-100%25_Offline_%2F_Zero_Cloud-success.svg)](#-privacy--architecture)

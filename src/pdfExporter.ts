@@ -173,9 +173,9 @@ function markdownPdfHtml(
 <html lang="en">
 <head>
   <meta charset="UTF-8">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'nonce-${nonce}' 'unsafe-inline'; script-src 'nonce-${nonce}' ${webview.cspSource}; font-src ${webview.cspSource} data:;">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'nonce-${nonce}' ${webview.cspSource}; font-src ${webview.cspSource} data:;">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <style nonce="${nonce}">
+  <style>
     * { box-sizing: border-box; }
     body {
       margin: 0;
@@ -394,7 +394,7 @@ function markdownPdfHtml(
       const codeHolders = [];
 
       // 1. Protect fenced code blocks (\`\`\`...\`\`\` and ~~~...~~~)
-      md = md.replace(/^(\`{3,}|~{3,})[^\\r\\n]*\\r?\\n([\\s\\S]*?)^\\\\1\\s*$/gm, (m) => {
+      md = md.replace(/^(\`{3,}|~{3,})[^\\r\\n]*\\r?\\n([\\s\\S]*?)^\\1\\s*$/gm, (m) => {
         codeHolders.push(m);
         return '@@@CODE_BLOCK_' + (codeHolders.length - 1) + '@@@';
       });
@@ -460,6 +460,8 @@ function markdownPdfHtml(
           'msub', 'msup', 'mfrac', 'msqrt', 'mroot', 'mtext', 'mspace',
           'mover', 'munder', 'munderover', 'mtable', 'mtr', 'mtd'
         ],
+        // Stylesheets inside the document could restyle the export page
+        FORBID_TAGS: ['style'],
         ALLOW_UNKNOWN_PROTOCOLS: true
       });
 
@@ -482,6 +484,11 @@ function markdownPdfHtml(
         startOnLoad: false,
         securityLevel: 'strict',
         theme: mermaidTheme,
+        // Mermaid 12 defaults to ELK and a new look; keep the v11 rendering.
+        layout: 'dagre',
+        look: 'classic',
+        flowchart: { wrappingWidth: 200, minNodeWidth: 0 },
+        state: { wrappingWidth: 200, minNodeWidth: 0 },
         htmlLabels: false,
         suppressErrorRendering: true,
         fontFamily: '-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif',
