@@ -123,6 +123,16 @@
             3
           ],
           "description": "Rasterization scale factor for Mermaid diagrams (2 = 2x Retina quality)."
+        },
+        "markdownPdf.header": {
+          "type": "string",
+          "default": "",
+          "description": "Default page header. Use | to separate left | center | right. Placeholders: {title} {file} {date} {page} {pages}. Empty for none."
+        },
+        "markdownPdf.footer": {
+          "type": "string",
+          "default": "",
+          "description": "Default page footer, for example: Page {page} of {pages}. Same format as the header. Empty for none."
         }
       }
     }
@@ -130,7 +140,7 @@
   "scripts": {
     "vscode:prepublish": "npm run compile",
     "compile": "tsc -p . --noEmit && node esbuild.config.mjs",
-    "watch": "esbuild src/extension.ts --bundle --outfile=dist/extension.js --external:vscode --format=cjs --platform=node --target=node18 --watch",
+    "watch": "esbuild src/extension.ts --bundle --outfile=dist/extension.js --external:vscode --loader:.css=text --format=cjs --platform=node --target=node18 --watch",
     "check": "tsc -p . --noEmit",
     "package": "vsce package --no-dependencies"
   },
@@ -140,6 +150,7 @@
     "@vscode/vsce": "^3.6.0",
     "dompurify": "3.5.3",
     "esbuild": "^0.25.0",
+    "highlight.js": "11.13.0",
     "html2canvas": "1.4.1",
     "jspdf": "4.2.1",
     "katex": "0.18.4",

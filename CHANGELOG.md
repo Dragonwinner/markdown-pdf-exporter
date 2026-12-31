@@ -4,6 +4,11 @@ All notable changes to the **Markdown to PDF (with Mermaid & Math)** extension w
 
 ## [Unreleased]
 
+### Added
+- Export page with all options and a preview of the PDF pages.
+- Page headers and footers.
+- Syntax highlighting for fenced code blocks.
+
 ### Fixed
 - `$` signs inside fenced code blocks are no longer treated as math.
 - KaTeX equations and Mermaid labels lost their inline styles in the export panel.

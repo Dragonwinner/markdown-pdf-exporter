@@ -46,13 +46,16 @@ await esbuild.build({
   format: "cjs",
   platform: "node",
   target: "node18",
+  loader: {
+    ".css": "text",
+  },
 });
 
-// 2. Build PDF Browser Runtime bundle (with CSS-as-text loader for KaTeX)
+// 2. Build the export page (options, preview and PDF generation)
 await esbuild.build({
   ...sharedOptions,
-  entryPoints: ["src/pdfRuntime.ts"],
-  outfile: "dist/pdfRuntime.js",
+  entryPoints: ["src/exportPage.ts"],
+  outfile: "dist/exportPage.js",
   format: "esm",
   platform: "browser",
   target: "es2022",
@@ -77,7 +80,7 @@ const credentialPatterns = [
   ["secret key", /\bsk-(?:proj-)?[A-Za-z0-9_-]{20,}\b/g],
 ];
 
-for (const bundlePath of ["dist/extension.js", "dist/pdfRuntime.js"]) {
+for (const bundlePath of ["dist/extension.js", "dist/exportPage.js"]) {
   const source = await readFile(bundlePath, "utf8");
 
   for (const [label, pattern] of credentialPatterns) {

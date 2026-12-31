@@ -1,19 +1,19 @@
 import * as path from "path";
 import * as vscode from "vscode";
+import { formatBand, parseBand } from "./bands";
+import pageCss from "./exportPage.css";
 import { inlineLocalImages } from "./imageInliner";
-import { ExportOptions, MarkdownPdfPayload, PdfMessage } from "./types";
+import { ExportOptions, HostMessage, MarkdownDocument, PageMessage, PageState } from "./types";
+
+const openPanels = new Map<string, vscode.WebviewPanel>();
 
 export async function exportMarkdownAsPdf(
   context: vscode.ExtensionContext,
   explorerUri?: vscode.Uri
 ): Promise<void> {
-  let document: vscode.TextDocument | undefined;
-
-  if (explorerUri) {
-    document = await vscode.workspace.openTextDocument(explorerUri);
-  } else {
-    document = vscode.window.activeTextEditor?.document;
-  }
+  const document = explorerUri
+    ? await vscode.workspace.openTextDocument(explorerUri)
+    : vscode.window.activeTextEditor?.document;
 
   if (!document || !isMarkdownDocument(document)) {
     void vscode.window.showWarningMessage(
@@ -22,98 +22,158 @@ export async function exportMarkdownAsPdf(
     return;
   }
 
-  const defaultUri = defaultPdfUri(document);
-  const target = await vscode.window.showSaveDialog({
-    defaultUri,
-    filters: { "PDF Document": ["pdf"] },
-    saveLabel: "Export as PDF",
-    title: "Export Markdown as PDF",
-  });
-
-  if (!target) {
+  const uri = document.uri;
+  const key = uri.toString();
+  const existing = openPanels.get(key);
+  if (existing) {
+    existing.reveal();
     return;
   }
 
-  const config = vscode.workspace.getConfiguration("markdownPdf");
-  const options: ExportOptions = {
+  const sourceName = path.basename(document.fileName);
+  const panel = vscode.window.createWebviewPanel(
+    "markdownPdf.export",
+    `Export ${sourceName}`,
+    vscode.ViewColumn.Active,
+    {
+      enableScripts: true,
+      localResourceRoots: [vscode.Uri.joinPath(context.extensionUri, "dist")],
+      retainContextWhenHidden: true,
+    }
+  );
+  openPanels.set(key, panel);
+
+  const post = (message: HostMessage) => void panel.webview.postMessage(message);
+  const subscriptions = [
+    panel.webview.onDidReceiveMessage(async (message: PageMessage) => {
+      switch (message.type) {
+        case "getDocument":
+          try {
+            post({ type: "document", document: await readMarkdown(uri) });
+          } catch (error) {
+            post({ type: "documentError", message: messageOf(error) });
+          }
+          break;
+        case "save":
+          await savePdf(document, message.base64, message.pageCount, post);
+          break;
+        case "saveDefaults":
+          try {
+            await saveDefaults(uri, message.options);
+            post({ type: "status", message: "Saved as defaults." });
+          } catch (error) {
+            post({
+              type: "status",
+              message: `Could not save defaults: ${messageOf(error)}`,
+              error: true,
+            });
+          }
+          break;
+      }
+    }),
+    vscode.workspace.onDidChangeTextDocument((event) => {
+      if (event.document.uri.toString() === key && event.contentChanges.length > 0) {
+        post({ type: "documentChanged" });
+      }
+    }),
+  ];
+  panel.onDidDispose(() => {
+    openPanels.delete(key);
+    subscriptions.forEach((subscription) => subscription.dispose());
+  });
+
+  panel.webview.html = exportPageHtml(context, panel.webview, {
+    sourceName,
+    options: readOptions(uri),
+  });
+}
+
+async function readMarkdown(uri: vscode.Uri): Promise<MarkdownDocument> {
+  const document = await vscode.workspace.openTextDocument(uri);
+  const markdown = await inlineLocalImages(document.getText(), uri);
+  return extractMermaidFences(markdown, path.basename(document.fileName));
+}
+
+function readOptions(uri: vscode.Uri): ExportOptions {
+  const config = vscode.workspace.getConfiguration("markdownPdf", uri);
+  return {
     previewTheme: config.get<ExportOptions["previewTheme"]>("previewTheme", "default"),
     pageSize: config.get<ExportOptions["pageSize"]>("pageSize", "a4"),
     orientation: config.get<ExportOptions["orientation"]>("orientation", "portrait"),
     margin: config.get<number>("margin", 32),
     highDpi: config.get<number>("highDpi", 2),
+    header: parseBand(config.get<string>("header", "")),
+    footer: parseBand(config.get<string>("footer", "")),
+  };
+}
+
+async function saveDefaults(uri: vscode.Uri, options: ExportOptions): Promise<void> {
+  const config = vscode.workspace.getConfiguration("markdownPdf", uri);
+  const values = {
+    ...options,
+    header: formatBand(options.header),
+    footer: formatBand(options.footer),
   };
 
-  const markdownWithImages = await inlineLocalImages(document.getText(), document.uri);
-  const payload: MarkdownPdfPayload = {
-    ...extractMermaidFences(markdownWithImages, path.basename(document.fileName)),
-    options,
-  };
-
-  const distRoot = vscode.Uri.joinPath(context.extensionUri, "dist");
-  const panel = vscode.window.createWebviewPanel(
-    "markdownPdf.exportPreview",
-    `Exporting ${path.basename(target.fsPath)}...`,
-    vscode.ViewColumn.Beside,
-    {
-      enableScripts: true,
-      localResourceRoots: [distRoot],
-      retainContextWhenHidden: true,
+  for (const [name, value] of Object.entries(values)) {
+    if (config.get(name) === value) {
+      continue;
     }
+    // Write where the setting is already overridden, or the change would have no effect
+    const scopes = config.inspect(name);
+    const target =
+      scopes?.workspaceFolderValue !== undefined
+        ? vscode.ConfigurationTarget.WorkspaceFolder
+        : scopes?.workspaceValue !== undefined
+          ? vscode.ConfigurationTarget.Workspace
+          : vscode.ConfigurationTarget.Global;
+    await config.update(name, value, target);
+  }
+}
+
+async function savePdf(
+  document: vscode.TextDocument,
+  base64: string,
+  pageCount: number,
+  post: (message: HostMessage) => void
+): Promise<void> {
+  const target = await vscode.window.showSaveDialog({
+    defaultUri: defaultPdfUri(document),
+    filters: { "PDF Document": ["pdf"] },
+    saveLabel: "Export as PDF",
+    title: "Export Markdown as PDF",
+  });
+  if (!target) {
+    return;
+  }
+
+  try {
+    await vscode.workspace.fs.writeFile(target, Buffer.from(base64, "base64"));
+  } catch (error) {
+    const message = `Could not write PDF file: ${messageOf(error)}`;
+    post({ type: "status", message, error: true });
+    void vscode.window.showErrorMessage(message);
+    return;
+  }
+
+  const name = path.basename(target.fsPath);
+  const pages = pageCount === 1 ? "1 page" : `${pageCount} pages`;
+  post({ type: "status", message: `Exported ${name} (${pages}).` });
+
+  const action = await vscode.window.showInformationMessage(
+    `Successfully exported ${name} (${pages}).`,
+    "Open PDF",
+    "Reveal in Explorer"
   );
+  if (action === "Open PDF") {
+    await vscode.env.openExternal(target);
+  } else if (action === "Reveal in Explorer") {
+    await vscode.commands.executeCommand("revealFileInOS", target);
+  }
+}
 
-  panel.webview.html = markdownPdfHtml(context, panel.webview, payload);
-
-  const subscription = panel.webview.onDidReceiveMessage(
-    async (message: PdfMessage) => {
-      if (message.type === "progress" && message.message) {
-        panel.title = `Exporting: ${message.message}`;
-        return;
-      }
-
-      if (message.type === "error") {
-        void vscode.window.showErrorMessage(
-          `PDF export failed: ${message.message ?? "Unknown error"}`
-        );
-        panel.dispose();
-        return;
-      }
-
-      if (message.type !== "pdfReady" || !message.base64) {
-        return;
-      }
-
-      try {
-        await vscode.workspace.fs.writeFile(
-          target,
-          Buffer.from(message.base64, "base64")
-        );
-
-        const pages =
-          message.pageCount === 1
-            ? "1 page"
-            : `${message.pageCount ?? 0} pages`;
-
-        panel.dispose();
-
-        const action = await vscode.window.showInformationMessage(
-          `Successfully exported ${path.basename(target.fsPath)} (${pages}).`,
-          "Open PDF",
-          "Reveal in Explorer"
-        );
-
-        if (action === "Open PDF") {
-          await vscode.env.openExternal(target);
-        } else if (action === "Reveal in Explorer") {
-          await vscode.commands.executeCommand("revealFileInOS", target);
-        }
-      } catch (error) {
-        const detail = error instanceof Error ? error.message : String(error);
-        void vscode.window.showErrorMessage(`Could not write PDF file: ${detail}`);
-      }
-    }
-  );
-
-  panel.onDidDispose(() => subscription.dispose());
+function messageOf(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
 }
 
 function isMarkdownDocument(document: vscode.TextDocument): boolean {
@@ -158,647 +218,114 @@ function extractMermaidFences(
   return { markdown: prepared, diagrams, sourceName };
 }
 
-function markdownPdfHtml(
+function exportPageHtml(
   context: vscode.ExtensionContext,
   webview: vscode.Webview,
-  payload: MarkdownPdfPayload
+  state: PageState
 ): string {
   const nonce = nonceValue();
-  const runtimeUri = webview.asWebviewUri(
-    vscode.Uri.joinPath(context.extensionUri, "dist", "pdfRuntime.js")
+  const scriptUri = webview.asWebviewUri(
+    vscode.Uri.joinPath(context.extensionUri, "dist", "exportPage.js")
   );
-  const data = JSON.stringify(payload).replace(/</g, "\\u003c");
+  const stateJson = JSON.stringify(state).replace(/</g, "\\u003c");
+  const bandRows = (name: string) =>
+    ["Left", "Center", "Right"]
+      .map(
+        (side) =>
+          `<div class="row"><label for="${name}${side}">${side}</label>` +
+          `<input id="${name}${side}" name="${name}${side}" type="text" autocomplete="off"></div>`
+      )
+      .join("");
 
+  // #ui comes before #document so ids inside the Markdown cannot shadow the page's own
   return `<!doctype html>
 <html lang="en">
 <head>
   <meta charset="UTF-8">
   <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'nonce-${nonce}' ${webview.cspSource}; font-src ${webview.cspSource} data:;">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <style>
-    * { box-sizing: border-box; }
-    body {
-      margin: 0;
-      padding: 24px;
-      color: #1f2937;
-      background: #e5e7eb;
-      color-scheme: light;
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
-    }
-    .status-bar {
-      position: sticky;
-      top: 0;
-      z-index: 100;
-      margin: 0 auto 16px;
-      width: 780px;
-      padding: 12px 18px;
-      color: #ffffff;
-      background: #1e293b;
-      border-radius: 8px;
-      box-shadow: 0 4px 12px rgba(0,0,0,0.15);
-      font-size: 14px;
-      font-weight: 500;
-      display: flex;
-      align-items: center;
-      gap: 10px;
-    }
-    .spinner {
-      width: 16px;
-      height: 16px;
-      border: 2px solid rgba(255,255,255,0.3);
-      border-top-color: #38bdf8;
-      border-radius: 50%;
-      animation: spin 0.8s linear infinite;
-    }
-    @keyframes spin { to { transform: rotate(360deg); } }
-    article {
-      width: 780px;
-      margin: 0 auto;
-      padding: 50px 56px;
-      overflow: hidden;
-      color: #111827;
-      background: #ffffff;
-      box-shadow: 0 4px 20px rgba(0, 0, 0, 0.1);
-      font-size: 14.5px;
-      line-height: 1.65;
-    }
-    h1, h2, h3, h4, h5, h6 {
-      margin: 1.3em 0 0.5em;
-      line-height: 1.25;
-      color: #0f172a;
-      font-weight: 700;
-    }
-    h1 {
-      margin-top: 0;
-      font-size: 28px;
-      border-bottom: 2px solid #0284c7;
-      padding-bottom: 8px;
-    }
-    h2 {
-      font-size: 22px;
-      border-bottom: 1px solid #e2e8f0;
-      padding-bottom: 6px;
-    }
-    h3 { font-size: 18px; }
-    h4 { font-size: 16px; }
-    p { margin: 0.7em 0; }
-    a { color: #0284c7; text-decoration: underline; }
-    blockquote {
-      margin: 1.2em 0;
-      padding: 0.6em 1.2em;
-      color: #334155;
-      border-left: 4px solid #0284c7;
-      background: #f0f9ff;
-      border-radius: 0 6px 6px 0;
-    }
-    pre {
-      margin: 1.1em 0;
-      padding: 14px;
-      overflow: hidden;
-      border: 1px solid #e2e8f0;
-      background: #f8fafc;
-      border-radius: 6px;
-      font: 12.5px/1.55 Consolas, "Courier New", monospace;
-      white-space: pre-wrap;
-      word-break: break-word;
-    }
-    code {
-      font-family: Consolas, "Courier New", monospace;
-      background: #f1f5f9;
-      padding: 2px 5px;
-      border-radius: 4px;
-      font-size: 0.9em;
-      color: #be185d;
-    }
-    pre code {
-      background: transparent;
-      padding: 0;
-      color: #0f172a;
-    }
-    table {
-      width: 100%;
-      margin: 1.2em 0;
-      border-collapse: collapse;
-      font-size: 13.5px;
-    }
-    th, td {
-      padding: 8px 12px;
-      border: 1px solid #cbd5e1;
-      text-align: left;
-      vertical-align: top;
-    }
-    th {
-      background: #f1f5f9;
-      font-weight: 600;
-      color: #0f172a;
-    }
-    tr:nth-child(even) td {
-      background: #f8fafc;
-    }
-    img {
-      display: block;
-      max-width: 100%;
-      height: auto;
-      margin: 1.2em auto;
-      border-radius: 4px;
-    }
-    .mermaid-pdf-diagram {
-      margin: 20px 0;
-      padding: 16px;
-      overflow: hidden;
-      border: 1px solid #e2e8f0;
-      border-radius: 8px;
-      background: #ffffff;
-      text-align: center;
-      box-shadow: 0 1px 3px rgba(0,0,0,0.05);
-    }
-    .mermaid-pdf-diagram img {
-      display: block;
-      margin: 0 auto;
-      max-width: 100%;
-      height: auto;
-      background: #ffffff;
-    }
-    hr {
-      margin: 1.8em 0;
-      border: 0;
-      border-top: 1px solid #e2e8f0;
-    }
-    ul, ol { padding-left: 26px; margin: 0.7em 0; }
-    li { margin: 0.3em 0; }
-    article > * { break-inside: avoid; }
-    
-    /* KaTeX Math Styling */
-    .math-display {
-      display: block;
-      text-align: center;
-      margin: 1.4em auto;
-      font-size: 1.15em;
-      line-height: 1.4;
-      overflow-x: visible;
-    }
-    .math-inline {
-      display: inline-block;
-      vertical-align: middle;
-      font-size: 1.05em;
-      margin: 0 2px;
-    }
-    .katex {
-      font-family: KaTeX_Main, "Times New Roman", Times, "Cambria Math", "STIX Two Math", serif !important;
-      font-size: 1.1em;
-      line-height: 1.2;
-    }
-    .katex-display {
-      margin: 0.5em 0 !important;
-      text-align: center;
-    }
-    .katex-display > .katex {
-      display: inline-block;
-      white-space: normal;
-      text-align: center;
-    }
-  </style>
+  <title>Export PDF</title>
+  <style>${pageCss}</style>
 </head>
 <body>
-  <div class="status-bar" id="statusBar">
-    <div class="spinner"></div>
-    <span id="status">Initializing PDF export engine...</span>
+  <script type="application/json" id="state">${stateJson}</script>
+  <div id="ui">
+    <form id="options">
+      <div id="fields">
+        <h1>Export PDF</h1>
+        <p id="fileName">${escapeHtml(state.sourceName)}</p>
+
+        <fieldset>
+          <legend>Page</legend>
+          <div class="row"><label for="pageSize">Size</label>
+            <select id="pageSize" name="pageSize">
+              <option value="a4">A4</option>
+              <option value="letter">Letter</option>
+              <option value="legal">Legal</option>
+            </select></div>
+          <div class="row"><label for="orientation">Orientation</label>
+            <select id="orientation" name="orientation">
+              <option value="portrait">Portrait</option>
+              <option value="landscape">Landscape</option>
+            </select></div>
+          <div class="row"><label for="margin">Margin (pt)</label>
+            <input id="margin" name="margin" type="number" min="10" max="80" step="any" required></div>
+        </fieldset>
+
+        <fieldset>
+          <legend>Header</legend>
+          ${bandRows("header")}
+        </fieldset>
+        <fieldset>
+          <legend>Footer</legend>
+          ${bandRows("footer")}
+          <p class="hint">Insert into the selected header or footer box:</p>
+          <div id="inserts">
+            <button type="button" data-insert="{title}">Title</button>
+            <button type="button" data-insert="{file}">File name</button>
+            <button type="button" data-insert="{date}">Date</button>
+            <button type="button" data-insert="{page}">Page number</button>
+            <button type="button" data-insert="{pages}">Page count</button>
+          </div>
+        </fieldset>
+
+        <fieldset>
+          <legend>Mermaid diagrams</legend>
+          <div class="row"><label for="previewTheme">Theme</label>
+            <select id="previewTheme" name="previewTheme">
+              <option value="default">Default</option>
+              <option value="neutral">Neutral</option>
+              <option value="dark">Dark</option>
+              <option value="forest">Forest</option>
+              <option value="base">Base</option>
+            </select></div>
+          <div class="row"><label for="highDpi">Resolution</label>
+            <select id="highDpi" name="highDpi">
+              <option value="1">1x</option>
+              <option value="2">2x</option>
+              <option value="3">3x</option>
+            </select></div>
+        </fieldset>
+      </div>
+      <div id="actions">
+        <p id="status" role="status">Loading...</p>
+        <div id="buttons">
+          <button type="submit" id="previewButton">Preview PDF</button>
+          <button type="button" id="exportButton" class="primary">Export PDF...</button>
+        </div>
+        <button type="button" id="saveDefaults" class="link">Save options as defaults</button>
+      </div>
+    </form>
+    <main id="preview" tabindex="0" aria-label="PDF preview"></main>
   </div>
-  <article id="document"></article>
-
-  <script type="module" nonce="${nonce}">
-    import mermaid, { DOMPurify, html2canvas, jsPDF, katex, katexCss, marked } from "${runtimeUri}";
-
-    const vscode = acquireVsCodeApi();
-    const payload = ${data};
-    const article = document.getElementById('document');
-    const status = document.getElementById('status');
-
-    const update = msg => {
-      status.textContent = msg;
-      vscode.postMessage({ type: 'progress', message: msg });
-    };
-
-    try {
-      // Inject KaTeX stylesheet dynamically
-      if (katexCss) {
-        const styleEl = document.createElement('style');
-        styleEl.textContent = katexCss;
-        document.head.appendChild(styleEl);
-      }
-
-      update('Processing mathematical equations (KaTeX)...');
-      await tick();
-
-      let md = payload.markdown;
-      const codeHolders = [];
-
-      // 1. Protect fenced code blocks (\`\`\`...\`\`\` and ~~~...~~~)
-      md = md.replace(/^(\`{3,}|~{3,})[^\\r\\n]*\\r?\\n([\\s\\S]*?)^\\1\\s*$/gm, (m) => {
-        codeHolders.push(m);
-        return '@@@CODE_BLOCK_' + (codeHolders.length - 1) + '@@@';
-      });
-
-      // 2. Protect inline code (\`...\`)
-      md = md.replace(/(\`[^\`\\n]+\`)/g, (m) => {
-        codeHolders.push(m);
-        return '@@@CODE_BLOCK_' + (codeHolders.length - 1) + '@@@';
-      });
-
-      const mathHolders = [];
-
-      // 3. Extract and render Display Math $$...$$
-      md = md.replace(/\\$\\$([\\s\\S]+?)\\$\\$/g, (_, tex) => {
-        try {
-          const rendered = katex.renderToString(tex.trim(), {
-            displayMode: true,
-            output: 'html',
-            throwOnError: false
-          });
-          const index = mathHolders.push('<div class="math-display">' + rendered + '</div>') - 1;
-          return '\\n<div data-pdf-math="' + index + '"></div>\\n';
-        } catch (e) {
-          const fallback = '<pre class="math-error"><code>' + esc(tex) + '</code></pre>';
-          const index = mathHolders.push(fallback) - 1;
-          return '\\n<div data-pdf-math="' + index + '"></div>\\n';
-        }
-      });
-
-      // 4. Extract and render Inline Math $...$
-      md = md.replace(/(?<!\\\\)\\$([^\\n$]+?)(?<!\\\\)\\$/g, (_, tex) => {
-        try {
-          const rendered = katex.renderToString(tex.trim(), {
-            displayMode: false,
-            output: 'html',
-            throwOnError: false
-          });
-          const index = mathHolders.push('<span class="math-inline">' + rendered + '</span>') - 1;
-          return '<span data-pdf-math="' + index + '"></span>';
-        } catch (e) {
-          const fallback = '<span>$' + esc(tex) + '$</span>';
-          const index = mathHolders.push(fallback) - 1;
-          return '<span data-pdf-math="' + index + '"></span>';
-        }
-      });
-
-      // 5. Restore code blocks
-      md = md.replace(/@@@CODE_BLOCK_(\\d+)@@@/g, (_, idx) => codeHolders[Number(idx)] || '');
-
-      update('Parsing Markdown content...');
-      await tick();
-
-      const markedHtml = await marked.parse(md, { gfm: true, breaks: false });
-
-      article.innerHTML = DOMPurify.sanitize(markedHtml, {
-        ADD_ATTR: [
-          'data-mermaid-index', 'data-pdf-math', 'style', 'class',
-          'aria-hidden', 'viewBox', 'width', 'height', 'd', 'fill', 'stroke', 'xmlns'
-        ],
-        ADD_TAGS: [
-          'svg', 'path', 'g', 'rect', 'line', 'polygon', 'text', 'defs',
-          'clipPath', 'use', 'math', 'semantics', 'mrow', 'mi', 'mo', 'mn',
-          'msub', 'msup', 'mfrac', 'msqrt', 'mroot', 'mtext', 'mspace',
-          'mover', 'munder', 'munderover', 'mtable', 'mtr', 'mtd'
-        ],
-        // Stylesheets inside the document could restyle the export page
-        FORBID_TAGS: ['style'],
-        ALLOW_UNKNOWN_PROTOCOLS: true
-      });
-
-      // 6. Safe DOM-level math placeholder restoration (prevents regex replacement corruptions)
-      const mathElements = article.querySelectorAll('[data-pdf-math]');
-      mathElements.forEach(el => {
-        const idx = Number(el.dataset.pdfMath);
-        if (!isNaN(idx) && mathHolders[idx] !== undefined) {
-          const temp = document.createElement('div');
-          temp.innerHTML = mathHolders[idx];
-          if (temp.firstElementChild) {
-            el.replaceWith(temp.firstElementChild);
-          }
-        }
-      });
-
-      // --- Initialize Mermaid Engine ---
-      const mermaidTheme = payload.options.previewTheme || 'default';
-      mermaid.initialize({
-        startOnLoad: false,
-        securityLevel: 'strict',
-        theme: mermaidTheme,
-        // Mermaid 12 defaults to ELK and a new look; keep the v11 rendering.
-        layout: 'dagre',
-        look: 'classic',
-        flowchart: { wrappingWidth: 200, minNodeWidth: 0 },
-        state: { wrappingWidth: 200, minNodeWidth: 0 },
-        htmlLabels: false,
-        suppressErrorRendering: true,
-        fontFamily: '-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif',
-        themeVariables: {
-          background: '#ffffff',
-          primaryTextColor: '#111827',
-          secondaryTextColor: '#111827',
-          tertiaryTextColor: '#111827',
-          lineColor: '#374151',
-          textColor: '#111827'
-        }
-      });
-
-      const blocks = [...article.querySelectorAll('[data-mermaid-index]')];
-      if (blocks.length > 0) {
-        update('Rendering ' + blocks.length + ' Mermaid diagram(s)...');
-        await tick();
-
-        for (let i = 0; i < blocks.length; i++) {
-          update('Rendering diagram ' + (i + 1) + ' of ' + blocks.length + '...');
-          await tick();
-
-          const block = blocks[i];
-          const source = payload.diagrams[Number(block.dataset.mermaidIndex)];
-          if (!source) continue;
-
-          try {
-            const renderId = 'mdpdf-diagram-' + i + '-' + Date.now();
-            const rendered = await mermaid.render(renderId, source);
-            block.innerHTML = rendered.svg;
-
-            const svgEl = block.querySelector('svg');
-            if (svgEl) {
-              const dpiScale = payload.options.highDpi || 2;
-              const png = await withTimeout(svgToPng(svgEl, dpiScale), 10000);
-              if (png) {
-                const img = document.createElement('img');
-                const availableWidth = Math.max(1, block.clientWidth - 32);
-                const printableHeight = 860;
-                const fit = Math.min(1, availableWidth / png.width, printableHeight / png.height);
-
-                img.src = png.url;
-                img.alt = 'Mermaid Diagram ' + (i + 1);
-                img.width = Math.max(1, Math.floor(png.width * fit));
-                img.height = Math.max(1, Math.floor(png.height * fit));
-                block.innerHTML = '';
-                block.appendChild(img);
-              }
-            }
-          } catch (err) {
-            block.innerHTML =
-              '<pre><code>' + esc(source) + '</code></pre>' +
-              '<p style="color:#ef4444;font-weight:600">Diagram Render Warning: ' +
-              esc(err?.message || String(err)) + '</p>';
-          }
-        }
-      }
-
-      update('Finalizing layout assets...');
-      await waitForImages(article);
-      await document.fonts?.ready;
-
-      // --- Smart Pagination & jsPDF Assembly ---
-      const pageSize = payload.options.pageSize || 'a4';
-      const orientation = payload.options.orientation || 'portrait';
-      const margin = payload.options.margin || 32;
-
-      const pdf = new jsPDF({
-        orientation: orientation,
-        unit: 'pt',
-        format: pageSize,
-        compress: true,
-        putOnlyUsedFonts: true
-      });
-
-      const pw = pdf.internal.pageSize.getWidth();
-      const ph = pdf.internal.pageSize.getHeight();
-      const cw = pw - margin * 2;
-      const ch = ph - margin * 2;
-
-      const articleRect = article.getBoundingClientRect();
-      const captureWidth = Math.ceil(articleRect.width);
-      const naturalPageHeight = Math.floor((captureWidth * ch) / cw);
-      const articleStyle = getComputedStyle(article);
-      const verticalPadding =
-        parseFloat(articleStyle.paddingTop) + parseFloat(articleStyle.paddingBottom);
-      const availableHeight = Math.max(1, naturalPageHeight - verticalPadding);
-
-      const items = [...article.children].map(node => {
-        const style = getComputedStyle(node);
-        const marginY =
-          Math.max(0, parseFloat(style.marginTop)) +
-          Math.max(0, parseFloat(style.marginBottom));
-        return {
-          node,
-          height: Math.ceil(node.getBoundingClientRect().height + marginY)
-        };
-      });
-
-      const pages = [];
-      let page = [];
-      let used = 0;
-
-      for (const item of items) {
-        if (page.length && used + item.height > availableHeight) {
-          let carry = [];
-          const previous = page[page.length - 1];
-
-          // Avoid orphan headings
-          if (page.length > 1 && previous.node.matches('h1, h2, h3, h4, h5, h6')) {
-            carry = [page.pop()];
-            used -= carry[0].height;
-          }
-
-          pages.push(page);
-          page = carry;
-          used = carry.reduce((sum, entry) => sum + entry.height, 0);
-        }
-        page.push(item);
-        used += item.height;
-      }
-
-      if (page.length || pages.length === 0) {
-        pages.push(page);
-      }
-
-      let pageNumber = 0;
-      for (const pageItems of pages) {
-        update('Generating PDF page ' + (pageNumber + 1) + ' of ' + pages.length + '...');
-        await tick();
-
-        const captureArticle = article.cloneNode(false);
-        captureArticle.removeAttribute('id');
-        captureArticle.setAttribute('aria-hidden', 'true');
-        captureArticle.style.position = 'absolute';
-        captureArticle.style.left = '0';
-        captureArticle.style.top = '0';
-        captureArticle.style.margin = '0';
-        captureArticle.style.boxShadow = 'none';
-
-        for (const item of pageItems) {
-          captureArticle.appendChild(item.node.cloneNode(true));
-        }
-
-        document.body.appendChild(captureArticle);
-        await waitForImages(captureArticle);
-
-        let pageCanvas;
-        try {
-          const captureRect = captureArticle.getBoundingClientRect();
-          pageCanvas = await html2canvas(captureArticle, {
-            scale: 1.5,
-            width: Math.ceil(captureRect.width),
-            height: Math.ceil(captureRect.height),
-            windowWidth: Math.max(
-              document.documentElement.clientWidth,
-              Math.ceil(captureRect.width)
-            ),
-            windowHeight: Math.max(
-              document.documentElement.clientHeight,
-              Math.ceil(captureRect.height)
-            ),
-            scrollX: 0,
-            scrollY: 0,
-            backgroundColor: '#ffffff',
-            logging: false,
-            useCORS: true,
-            imageTimeout: 15000
-          });
-        } finally {
-          captureArticle.remove();
-        }
-
-        if (pageNumber > 0) {
-          pdf.addPage();
-        }
-
-        const fw = Math.min(cw, (ch * pageCanvas.width) / pageCanvas.height);
-        const rh = (pageCanvas.height * fw) / pageCanvas.width;
-        const xOffset = (pw - fw) / 2;
-
-        pdf.addImage(
-          pageCanvas.toDataURL('image/jpeg', 0.94),
-          'JPEG',
-          xOffset,
-          margin,
-          fw,
-          rh,
-          undefined,
-          'FAST'
-        );
-
-        pageCanvas.width = 1;
-        pageCanvas.height = 1;
-        pageNumber++;
-      }
-
-      update('Encoding & Saving PDF document...');
-      const bytes = new Uint8Array(pdf.output('arraybuffer'));
-      let bin = '';
-      for (let s = 0; s < bytes.length; s += 32768) {
-        bin += String.fromCharCode(...bytes.subarray(s, s + 32768));
-      }
-
-      vscode.postMessage({
-        type: 'pdfReady',
-        base64: btoa(bin),
-        pageCount: pageNumber
-      });
-    } catch (error) {
-      const msg = error?.message || String(error);
-      status.textContent = 'Export error: ' + msg;
-      vscode.postMessage({ type: 'error', message: msg });
-    }
-
-    function tick() {
-      return new Promise(resolve => setTimeout(resolve, 25));
-    }
-
-    function withTimeout(promise, ms) {
-      return Promise.race([
-        promise,
-        new Promise(resolve => setTimeout(() => resolve(null), ms))
-      ]);
-    }
-
-    async function svgToPng(svgEl, scale = 2) {
-      try {
-        const box = svgEl.viewBox?.baseVal;
-        const sw = box?.width || svgEl.getBoundingClientRect().width || 800;
-        const sh = box?.height || svgEl.getBoundingClientRect().height || 600;
-        const w = Math.ceil(sw) * scale;
-        const h = Math.ceil(sh) * scale;
-
-        const clone = svgEl.cloneNode(true);
-        clone.setAttribute('xmlns', 'http://www.w3.org/2000/svg');
-        clone.setAttribute('width', String(Math.ceil(sw)));
-        clone.setAttribute('height', String(Math.ceil(sh)));
-        clone.style.backgroundColor = '#ffffff';
-        clone.style.colorScheme = 'light';
-
-        const bg = document.createElementNS('http://www.w3.org/2000/svg', 'rect');
-        bg.setAttribute('width', '100%');
-        bg.setAttribute('height', '100%');
-        bg.setAttribute('fill', '#ffffff');
-        clone.insertBefore(bg, clone.firstChild);
-
-        const svgStr = new XMLSerializer().serializeToString(clone);
-        const dataUrl =
-          'data:image/svg+xml;base64,' +
-          btoa(unescape(encodeURIComponent(svgStr)));
-
-        return new Promise(resolve => {
-          const img = new Image();
-          img.onload = () => {
-            const canvas = document.createElement('canvas');
-            canvas.width = w;
-            canvas.height = h;
-            const ctx = canvas.getContext('2d');
-            if (ctx) {
-              ctx.fillStyle = '#ffffff';
-              ctx.fillRect(0, 0, w, h);
-              ctx.drawImage(img, 0, 0, w, h);
-              resolve({
-                url: canvas.toDataURL('image/png'),
-                width: sw,
-                height: sh
-              });
-            } else {
-              resolve(null);
-            }
-          };
-          img.onerror = () => resolve(null);
-          img.src = dataUrl;
-        });
-      } catch {
-        return null;
-      }
-    }
-
-    function waitForImages(root) {
-      return Promise.all(
-        [...root.querySelectorAll('img')].map(
-          img =>
-            img.complete
-              ? Promise.resolve()
-              : new Promise(resolve => {
-                  img.onload = resolve;
-                  img.onerror = resolve;
-                })
-        )
-      );
-    }
-
-    function esc(text) {
-      return String(text).replace(
-        /[&<>"']/g,
-        char =>
-          ({
-            '&': '&amp;',
-            '<': '&lt;',
-            '>': '&gt;',
-            '"': '&quot;',
-            "'": '&#39;'
-          }[char])
-      );
-    }
-  </script>
+  <article id="document" class="doc" aria-hidden="true"></article>
+  <script type="module" nonce="${nonce}" src="${scriptUri}"></script>
 </body>
 </html>`;
+}
+
+function escapeHtml(text: string): string {
+  return text.replace(/[&<>"]/g, (char) => `&#${char.charCodeAt(0)};`);
 }
 
 function nonceValue(): string {

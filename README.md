@@ -82,14 +82,15 @@ Unlike traditional PDF exporters that rely on external browser processes (Puppet
    The total energy equation is $E^2 = (mc^2)^2 + (pc)^2$.
    ````
 2. Right-click anywhere in the editor and choose **`Export Markdown as PDF`** (or click the PDF icon in the top right).
-3. Choose your save location and click **Save**.
-4. Once completed, click **`Open PDF`** in the notification banner to view your document!
+3. Set the page size, margins, header, footer and diagram options on the left. Click **Preview PDF** to see the result.
+4. Click **Export PDF...** and choose where to save it.
+5. Once completed, click **`Open PDF`** in the notification banner to view your document!
 
 ---
 
 ## ⚙️ Configuration & Settings
 
-Customize the export pipeline via VS Code Settings (`Ctrl+,` or `Cmd+,` &rarr; search `Markdown PDF`):
+The export page starts with your saved defaults. Change them with **Save options as defaults**, or via VS Code Settings (`Ctrl+,` or `Cmd+,` &rarr; search `Markdown PDF`):
 
 | Setting | Default | Options | Description |
 |---|---|---|---|
@@ -98,6 +99,12 @@ Customize the export pipeline via VS Code Settings (`Ctrl+,` or `Cmd+,` &rarr; s
 | `markdownPdf.orientation` | `"portrait"` | `portrait`, `landscape` | Page orientation. |
 | `markdownPdf.margin` | `32` | `10` to `80` | Document margin size in points (pt). |
 | `markdownPdf.highDpi` | `2` | `1`, `2`, `3` | Rasterization scale factor for Mermaid diagrams (2 = 2x Retina quality). |
+| `markdownPdf.header` | `""` | text | Default page header. |
+| `markdownPdf.footer` | `""` | text | Default page footer, e.g. `Page {page} of {pages}`. |
+
+**Headers and footers:** in settings, separate text with `|` for left, center and right (`{title} | | {date}`). Text without `|` is centered. Available placeholders: `{title}` (first `#` heading, or the file name), `{file}`, `{date}`, `{page}` and `{pages}`.
+
+**Code colors:** fenced code blocks are syntax highlighted when they name a supported language, e.g. ```` ```python ````.
 
 ---
 
